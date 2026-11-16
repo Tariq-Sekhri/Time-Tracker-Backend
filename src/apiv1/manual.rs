@@ -71,6 +71,26 @@ pub(super) async fn put_timer(
     }
 }
 
+#[derive(Deserialize)]
+pub(super) struct CancelTimer {
+    session_id: String,
+}
+
+pub(super) async fn cancel_timer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(cancel): Json<CancelTimer>,
+) -> Result<StatusCode, (StatusCode, String)> {
+    authenticate_active_bearer(&state.pool, &headers).await?;
+    if !manual::valid_session(&cancel.session_id) {
+        return Err(bad_request("invalid manual session"));
+    }
+    if manual::cancel(&state.pool, &cancel.session_id).await.map_err(internal_error)? {
+        publish(timer_event(None));
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub(super) async fn finish(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -87,7 +107,8 @@ pub(super) async fn finish(
     }
     let (stored, cleared) = manual::finish(&state.pool, &device.uuid, &entry)
         .await
-        .map_err(internal_error)?;
+        .map_err(internal_error)?
+        .ok_or((StatusCode::GONE, "manual timer cancelled".into()))?;
     info!("manual entry recorded device={} id={}", device.uuid, stored.id);
     if cleared {
         publish(timer_event(None));
@@ -241,6 +262,22 @@ mod tests {
             end_time: 200,
             device_uuid: String::new(),
         }
+    }
+
+    #[tokio::test]
+    async fn cancellation_discards_time_and_blocks_delayed_updates() {
+        let (state, token) = state().await;
+        let session = "cancel-session";
+        put_timer(State(state.clone()), headers(&token), Json(timer(session, "Discard"))).await.unwrap();
+        assert_eq!(cancel_timer(State(state.clone()), headers(&token), Json(CancelTimer { session_id: session.into() })).await.unwrap(), StatusCode::NO_CONTENT);
+        assert!(manual::get_timer(&state.pool).await.unwrap().is_none());
+        assert!(manual::entries_after(&state.pool, 0).await.unwrap().is_empty());
+        assert_eq!(put_timer(State(state.clone()), headers(&token), Json(timer(session, "Late edit"))).await.unwrap_err().0, StatusCode::GONE);
+        assert_eq!(finish(State(state.clone()), headers(&token), Json(entry(session))).await.unwrap_err().0, StatusCode::GONE);
+        put_timer(State(state.clone()), headers(&token), Json(timer("new-session", "Keep"))).await.unwrap();
+        cancel_timer(State(state.clone()), headers(&token), Json(CancelTimer { session_id: session.into() })).await.unwrap();
+        assert_eq!(manual::get_timer(&state.pool).await.unwrap().unwrap().session_id, "new-session");
+        assert!(manual::entries_after(&state.pool, 0).await.unwrap().is_empty());
     }
 
     #[tokio::test]

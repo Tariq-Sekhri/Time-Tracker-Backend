@@ -73,6 +73,7 @@ pub async fn ensure_schema(pool: &SqlitePool) -> Result<(), sqlx::Error> {
         title TEXT NOT NULL, project_name TEXT, start_time INTEGER NOT NULL,
         end_time INTEGER NOT NULL, device_uuid TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS manual_cancelled_sessions (session_id TEXT PRIMARY KEY);
     CREATE TABLE IF NOT EXISTS manual_projects (
         name TEXT PRIMARY KEY COLLATE NOCASE, color TEXT NOT NULL
     );",
@@ -99,7 +100,7 @@ pub async fn put_timer(
 ) -> Result<Option<PutTimer>, sqlx::Error> {
     let mut tx = pool.begin().await?;
     let finished: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM manual_entries WHERE session_id=?)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM manual_entries WHERE session_id=?1 UNION ALL SELECT 1 FROM manual_cancelled_sessions WHERE session_id=?1)")
             .bind(&timer.session_id)
             .fetch_one(&mut *tx)
             .await?;
@@ -137,6 +138,18 @@ pub async fn put_timer(
     Ok(Some(PutTimer::Saved(saved)))
 }
 
+/// A tombstone prevents delayed edits from reviving discarded sessions.
+/// Only the requested session is cleared; a newer running timer is preserved.
+pub async fn cancel(pool: &SqlitePool, session: &str) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query("INSERT OR IGNORE INTO manual_cancelled_sessions (session_id) VALUES (?)")
+        .bind(session).execute(&mut *tx).await?;
+    let cleared = sqlx::query("DELETE FROM manual_timer WHERE session_id=?")
+        .bind(session).execute(&mut *tx).await?.rows_affected() > 0;
+    tx.commit().await?;
+    Ok(cleared)
+}
+
 /// Records a finished session and clears the running timer if it is that
 /// session. Replays return the entry that was stored the first time.
 /// Returns whether the running timer was cleared.
@@ -144,8 +157,11 @@ pub async fn finish(
     pool: &SqlitePool,
     device: &str,
     entry: &Entry,
-) -> Result<(Entry, bool), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+) -> Result<Option<(Entry, bool)>, sqlx::Error> {
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
+    let cancelled: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM manual_cancelled_sessions WHERE session_id=?)")
+        .bind(&entry.session_id).fetch_one(&mut *tx).await?;
+    if cancelled { return Ok(None) }
     sqlx::query(
         "INSERT OR IGNORE INTO manual_entries(session_id,title,project_name,start_time,end_time,device_uuid)
          VALUES (?,?,?,?,?,?)",
@@ -172,7 +188,7 @@ pub async fn finish(
         .rows_affected()
         > 0;
     tx.commit().await?;
-    Ok((stored, cleared))
+    Ok(Some((stored, cleared)))
 }
 
 pub async fn entries_after(pool: &SqlitePool, after: i64) -> Result<Vec<Entry>, sqlx::Error> {

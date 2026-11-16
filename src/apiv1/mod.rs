@@ -328,7 +328,7 @@ pub fn v1_router(db:SqlitePool)->Router{
         .route("/sync", post(sync))
         .route("/afk", post(afk::upload))
         .route("/afk/{device_uuid}", get(afk::download))
-        .route("/manual/timer", get(manual::get_timer).put(manual::put_timer))
+        .route("/manual/timer", get(manual::get_timer).put(manual::put_timer).delete(manual::cancel_timer))
         .route("/manual/entries", get(manual::entries).post(manual::finish))
         .route("/manual/projects", get(manual::get_projects).put(manual::put_projects))
         .route("/ws", get(manual::websocket))
