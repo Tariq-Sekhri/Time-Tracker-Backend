@@ -16,6 +16,7 @@ pub(super) async fn upload(
     Json(evidence): Json<Vec<Evidence>>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let device = authenticate_active_bearer(&state.pool, &headers).await?;
+    super::require_logger(&state.pool, &device).await?;
     if evidence.len() > PAGE_SIZE || evidence.iter().any(|e| !e.valid()) {
         return Err(bad_request("invalid AFK evidence or batch size"));
     }
@@ -42,7 +43,7 @@ pub(super) async fn download(
         return Err(bad_request("invalid AFK cursor"));
     }
     let active: bool =
-        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE uuid=? AND is_active=1)")
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM devices WHERE uuid=? AND is_active=1 AND role='logger' AND NOT is_ai_assistant)")
             .bind(&device)
             .fetch_one(&state.pool)
             .await

@@ -1,3 +1,5 @@
+mod managed;
+mod roles;
 mod db;
 mod apiv1;
 mod admin;
@@ -16,6 +18,9 @@ use crate::db::{check_state, AppState, DATABASE_URL};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    if std::env::args().nth(1).as_deref() == Some("--managed") {
+        return managed::run().await;
+    }
     log::init()?;
     info!("Logger initialized (logs/info.log, logs/error.log)");
 

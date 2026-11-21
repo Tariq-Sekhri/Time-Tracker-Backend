@@ -19,6 +19,7 @@ pub struct AppState {
 pub async fn check_state(pool: &SqlitePool)-> anyhow::Result<()> {
     create_devices_table(pool).await?;
     ensure_devices_schema(pool).await?;
+    crate::roles::ensure_schema(pool).await?;
     create_log_table(pool).await?;
     ensure_logs_schema(pool).await?;
     afk::ensure_schema(pool).await?;

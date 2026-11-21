@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tower_http::cors::{Any, CorsLayer};
 use crate::db::{AppState, device::Device, log::Log};
-use crate::db::device::{generate_auth_token, get_device_by_raw_token, insert_device, mark_log_received, update_last_sync_id, PubDevice};
+use crate::db::device::{generate_auth_token, get_device_by_raw_token, mark_log_received, update_last_sync_id, PubDevice};
 use crate::{error, info};
 use anyhow::Result;
 use sqlx::Error as SqlxError;
@@ -20,6 +20,8 @@ pub async fn check() -> &'static str {
 #[derive(Deserialize)]
  struct RegisterPayload {
     name: String,
+    #[serde(default)]
+    role: crate::roles::Role,
 }
 
 #[derive(Serialize)]
@@ -27,18 +29,20 @@ struct RegisterReturn{
     uuid:String,
     token:String,
     is_active: bool,
+    role: crate::roles::Role,
 }
 
 async fn register(State(state):State<AppState>,Json(pay_load):Json<RegisterPayload>)->Result<(StatusCode,Json<RegisterReturn>), (StatusCode, String)>{
     info!("Register request for device name={}", pay_load.name);
     let token = generate_auth_token().map_err(internal_error)?;
     let new_device = Device::new(pay_load.name, &token).map_err(internal_error)?;
-    insert_device(&state.pool, new_device.clone()).await.map_err(internal_error)?;
+    crate::roles::insert_registered(&state.pool, &new_device, pay_load.role).await.map_err(internal_error)?;
     info!("Registered device uuid={} name={}", new_device.uuid, new_device.name);
     Ok((StatusCode::OK, Json(RegisterReturn{
         uuid: new_device.uuid,
         token,
         is_active: new_device.is_active,
+        role: pay_load.role,
         }))
     )
 
@@ -53,6 +57,7 @@ async fn register(State(state):State<AppState>,Json(pay_load):Json<RegisterPaylo
 
 async fn upload_all_logs(State(state): State<AppState>, Json(payload): Json<LogPayload>) -> Result<StatusCode, (StatusCode, String)> {
     let device = authenticate_active(&state.pool, payload.token).await?;
+    require_logger(&state.pool, &device).await?;
     let device_uuid = device.uuid;
     let logs = payload.logs;
     if logs.is_empty() {
@@ -115,6 +120,7 @@ async fn sync(
 ) -> Result<StatusCode, (StatusCode, String)> {
     let device = authenticate_active(&state.pool, payload.token).await?;
 
+    require_logger(&state.pool, &device).await?;
     let device_uuid = device.uuid;
     info!(
         "sync device={} incoming_logs={} deleted_ids={}",
@@ -181,15 +187,19 @@ async fn sync(
 
 
 
+async fn require_logger(pool: &SqlitePool, device: &Device) -> Result<(), (StatusCode, String)> {
+    if !crate::roles::is_logger(pool, &device.uuid).await.map_err(internal_error)? {
+        return Err((StatusCode::FORBIDDEN, "Only logger devices can upload activity".into()));
+    }
+    Ok(())
+}
+
 async fn get_devices(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<(StatusCode, Json<Vec<PubDevice>>), (StatusCode, String)> {
+) -> Result<(StatusCode, Json<Vec<crate::roles::ListedDevice>>), (StatusCode, String)> {
     authenticate_active_bearer(&state.pool, &headers).await?;
-    let db = &state.pool;
-    let devices:Vec<PubDevice> = sqlx::query_as(
-        "select name, uuid, last_sync_id, last_log_received_at, is_active from devices where is_active = 1"
-    ).fetch_all(db).await.map_err(internal_error)?;
+    let devices = crate::roles::list(&state.pool, true).await.map_err(internal_error)?;
     info!("get_devices returned {} device(s)", devices.len());
     Ok((StatusCode::OK, Json(devices)))
 }
@@ -206,7 +216,7 @@ async fn get_device_logs(
 ) -> Result<(StatusCode, Json<Vec<Log>>), (StatusCode, String)> {
     authenticate_active_bearer(&state.pool, &headers).await?;
     let exists: Option<i64> = sqlx::query_scalar(
-        "SELECT 1 FROM devices WHERE uuid = ? AND is_active = 1 LIMIT 1",
+        "SELECT 1 FROM devices WHERE uuid = ? AND is_active = 1 AND role = 'logger' AND NOT is_ai_assistant LIMIT 1",
     )
         .bind(&device_uuid)
         .fetch_optional(&state.pool)
@@ -253,7 +263,7 @@ async fn get_devices_logs(
         logs.extend(sqlx::query_as::<_, Log>(
         "SELECT logs.* FROM logs
          JOIN devices ON devices.uuid = logs.device_uuid
-         WHERE logs.device_uuid = ? AND logs.id > ? AND devices.is_active = 1")
+         WHERE logs.device_uuid = ? AND logs.id > ? AND devices.is_active = 1 AND devices.role = 'logger' AND NOT devices.is_ai_assistant")
         .bind(&device.uuid)
         .bind(&device.last_sync_id)
         .fetch_all(&state.pool)
@@ -338,6 +348,7 @@ pub fn v1_router(db:SqlitePool)->Router{
         .allow_headers(Any);
     Router::new()
         .route("/check", get(check))
+        .route("/info", get(crate::roles::info))
         .route("/register", post(register))
         .route("/status", post(device_status))
         .route("/upload_all_logs", post(upload_all_logs))
@@ -446,6 +457,7 @@ async fn device_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::device::insert_device;
     use crate::db::{check_state, device::Device};
     use sqlx::sqlite::SqlitePoolOptions;
 

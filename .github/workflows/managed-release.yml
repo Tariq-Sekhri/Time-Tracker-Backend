@@ -1,0 +1,65 @@
+name: Publish managed sync server
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    strategy:
+      matrix:
+        include:
+          - runner: windows-latest
+            platform: windows-x64
+            suffix: .exe
+          - runner: ubuntu-24.04
+            platform: linux-x64
+            suffix: ''
+    runs-on: ${{ matrix.runner }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      PLATFORM: ${{ matrix.platform }}
+      SUFFIX: ${{ matrix.suffix }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.96.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build and sign
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          cargo metadata --locked --no-deps --format-version 1 |
+            node -e 'const m = JSON.parse(require("node:fs").readFileSync(0)); if (m.packages[0].version !== process.argv[1]) process.exit(1)' "$version"
+          cargo build --release --locked
+          mkdir -p release
+          asset="time-tracker-backend-$version-$PLATFORM$SUFFIX"
+          cp "target/release/Time-Tracker-Backend$SUFFIX" "release/$asset"
+          (cd release && npx --yes --package @tauri-apps/cli@2.8.4 tauri signer sign "$asset")
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sync-server-${{ matrix.platform }}
+          path: release/
+          if-no-files-found: error
+  release:
+    needs: package
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: sync-server-*
+          merge-multiple: true
+          path: release
+      - name: Publish signed packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Time Tracker Backend $GITHUB_REF_NAME" --generate-notes release/*
