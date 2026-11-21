@@ -193,10 +193,16 @@ async fn get_devices(
     info!("get_devices returned {} device(s)", devices.len());
     Ok((StatusCode::OK, Json(devices)))
 }
+#[derive(Deserialize)]
+struct DeviceLogsQuery {
+    after: Option<i64>,
+}
+
 async fn get_device_logs(
     State(state): State<AppState>,
     headers: HeaderMap,
     Path(device_uuid): Path<String>,
+    Query(query): Query<DeviceLogsQuery>,
 ) -> Result<(StatusCode, Json<Vec<Log>>), (StatusCode, String)> {
     authenticate_active_bearer(&state.pool, &headers).await?;
     let exists: Option<i64> = sqlx::query_scalar(
@@ -212,12 +218,22 @@ async fn get_device_logs(
         return Err((StatusCode::NOT_FOUND, "device not found".to_string()));
     }
 
-    let logs: Vec<Log> = sqlx::query_as::<_, Log>(
-        "SELECT * FROM logs WHERE device_uuid = ?")
+    let logs: Vec<Log> = if let Some(after) = query.after {
+        sqlx::query_as::<_, Log>(
+            "SELECT * FROM logs WHERE device_uuid = ? AND id > ? ORDER BY id ASC",
+        )
         .bind(&device_uuid)
+        .bind(after)
         .fetch_all(&state.pool)
         .await
-        .map_err(internal_error)?;
+        .map_err(internal_error)?
+    } else {
+        sqlx::query_as::<_, Log>("SELECT * FROM logs WHERE device_uuid = ?")
+            .bind(&device_uuid)
+            .fetch_all(&state.pool)
+            .await
+            .map_err(internal_error)?
+    };
 
     info!("get_device_logs device={} returned {} log(s)", device_uuid, logs.len());
     Ok((StatusCode::OK, Json(logs)))
@@ -333,7 +349,7 @@ pub fn v1_router(db:SqlitePool)->Router{
         .route("/manual/projects", get(manual::get_projects).put(manual::put_projects))
         .route("/ws", get(manual::websocket))
         .route("/devices", get(get_devices))
-        .route("/devices/", get(get_devices_logs))
+        .route("/devices/", get(get_devices_logs).post(get_devices_logs))
         .route("/devices/{device_uuid}", get(get_device_logs))
         .route("/ai/time-blocks", get(get_ai_time_blocks))
         .layer(cors)
@@ -626,5 +642,108 @@ mod tests {
         )
         .await;
         assert_eq!(result.unwrap_err().0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn post_devices_logs_and_after_query_return_incremental_active_logs() {
+        use axum::{body::{Body, to_bytes}, http::Request};
+        use tower::ServiceExt;
+
+        let (state, token, active_uuid) = test_state().await;
+        for id in [1, 2, 3] {
+            insert_test_log(&state, &active_uuid, id).await;
+        }
+        let inactive = Device::new("inactive".to_string(), &"inactive-token".to_string()).unwrap();
+        let inactive_uuid = inactive.uuid.clone();
+        insert_device(&state.pool, inactive).await.unwrap();
+        insert_test_log(&state, &inactive_uuid, 1).await;
+
+        let requester = Device::new("phone".to_string(), &"phone-token".to_string()).unwrap();
+        let requester_uuid = requester.uuid.clone();
+        insert_device(&state.pool, requester).await.unwrap();
+        sqlx::query("UPDATE devices SET is_active = 1 WHERE uuid = ?")
+            .bind(&requester_uuid)
+            .execute(&state.pool)
+            .await
+            .unwrap();
+
+        let app = v1_router(state.pool.clone());
+
+        let req_body = serde_json::json!([
+            {
+                "uuid": active_uuid,
+                "name": "desktop",
+                "last_sync_id": 1,
+                "last_log_received_at": null,
+                "is_active": true
+            },
+            {
+                "uuid": inactive_uuid,
+                "name": "inactive",
+                "last_sync_id": 0,
+                "last_log_received_at": null,
+                "is_active": true
+            }
+        ]);
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/devices/")
+                    .header("Authorization", "Bearer phone-token")
+                    .header("content-type", "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let logs: Vec<Log> =
+            serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap())
+                .unwrap();
+        assert_eq!(logs.iter().map(|l| l.id).collect::<Vec<_>>(), vec![2, 3]);
+        assert!(logs.iter().all(|l| l.device_uuid == active_uuid));
+
+        let after_response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/devices/{active_uuid}?after=2"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(after_response.status(), StatusCode::OK);
+        let after_logs: Vec<Log> = serde_json::from_slice(
+            &to_bytes(after_response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_logs.iter().map(|l| l.id).collect::<Vec<_>>(), vec![3]);
+
+        let all_response = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/devices/{active_uuid}"))
+                    .header("Authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(all_response.status(), StatusCode::OK);
+        let all_logs: Vec<Log> = serde_json::from_slice(
+            &to_bytes(all_response.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(all_logs.len(), 3);
     }
 }
