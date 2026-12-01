@@ -1,4 +1,4 @@
-use super::{authenticate_active_bearer, bad_request, internal_error};
+use super::{authenticate_active_bearer, authenticate_writable_bearer, bad_request, internal_error};
 use crate::db::{
     AppState,
     afk::{self, Evidence, PAGE_SIZE},
@@ -15,7 +15,7 @@ pub(super) async fn upload(
     headers: HeaderMap,
     Json(evidence): Json<Vec<Evidence>>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_active_bearer(&state.pool, &headers).await?;
+    let device = authenticate_writable_bearer(&state.pool, &headers).await?;
     super::require_logger(&state.pool, &device).await?;
     if evidence.len() > PAGE_SIZE || evidence.iter().any(|e| !e.valid()) {
         return Err(bad_request("invalid AFK evidence or batch size"));

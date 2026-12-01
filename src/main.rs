@@ -37,6 +37,32 @@ async fn main() -> Result<()> {
     check_state(&db).await?;
     info!("Database schema verified");
 
+    // Local administrator provisioning; integration credentials never receive
+    // admin access and cannot self-approve or change their permissions.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(String::as_str) == Some("--provision-reader") {
+        let path = args.get(2).context("usage: --provision-reader <credential-file>")?;
+        let mut output = std::fs::OpenOptions::new().write(true).create_new(true).open(path)?;
+        let token = db::device::generate_auth_token()?;
+        let mut device = db::device::Device::new("Life Game (read-only)".into(), &token)?;
+        device.is_active = true;
+        device.read_only = true;
+        let credentials = serde_json::json!({
+            "base_url": "http://127.0.0.1:8765/v1",
+            "uuid": device.uuid,
+            "token": token
+        });
+        if let Err(error) = db::device::insert_device(&db, device).await {
+            drop(output);
+            let _ = std::fs::remove_file(path);
+            return Err(error);
+        }
+        use std::io::Write;
+        output.write_all(serde_json::to_string_pretty(&credentials)?.as_bytes())?;
+        info!("Provisioned read-only integration; credentials saved to the supplied file");
+        return Ok(());
+    }
+
     let admin_password = std::env::var("TIME_TRACKER_ADMIN_PASSWORD")
         .context("TIME_TRACKER_ADMIN_PASSWORD must be set before starting the backend")?;
     if admin_password.trim().is_empty() {

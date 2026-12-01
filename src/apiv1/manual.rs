@@ -1,4 +1,4 @@
-use super::{authenticate_active_bearer, bad_request, internal_error};
+use super::{authenticate_active_bearer, authenticate_writable_bearer, bad_request, internal_error};
 use crate::db::{
     AppState,
     manual::{self, Entry, Project, PutTimer, Timer},
@@ -49,7 +49,7 @@ pub(super) async fn put_timer(
     headers: HeaderMap,
     Json(timer): Json<Timer>,
 ) -> Result<Response, (StatusCode, String)> {
-    let device = authenticate_active_bearer(&state.pool, &headers).await?;
+    let device = authenticate_writable_bearer(&state.pool, &headers).await?;
     if !manual::valid_session(&timer.session_id)
         || !manual::valid_text(&timer.title, timer.project_name.as_deref())
         || timer.start_time < 0
@@ -81,7 +81,7 @@ pub(super) async fn cancel_timer(
     headers: HeaderMap,
     Json(cancel): Json<CancelTimer>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    authenticate_active_bearer(&state.pool, &headers).await?;
+    authenticate_writable_bearer(&state.pool, &headers).await?;
     if !manual::valid_session(&cancel.session_id) {
         return Err(bad_request("invalid manual session"));
     }
@@ -96,7 +96,7 @@ pub(super) async fn finish(
     headers: HeaderMap,
     Json(entry): Json<Entry>,
 ) -> Result<Json<Entry>, (StatusCode, String)> {
-    let device = authenticate_active_bearer(&state.pool, &headers).await?;
+    let device = authenticate_writable_bearer(&state.pool, &headers).await?;
     if !manual::valid_session(&entry.session_id)
         || !manual::valid_text(&entry.title, entry.project_name.as_deref())
         || entry.start_time < 0
@@ -149,7 +149,7 @@ pub(super) async fn put_projects(
     headers: HeaderMap,
     Json(projects): Json<Vec<Project>>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    authenticate_active_bearer(&state.pool, &headers).await?;
+    authenticate_writable_bearer(&state.pool, &headers).await?;
     if projects.len() > 1000
         || projects.iter().any(|p| {
             p.name.trim().is_empty() || p.name.chars().count() > manual::MAX_PROJECT_NAME_CHARS || !manual::valid_color(&p.color)

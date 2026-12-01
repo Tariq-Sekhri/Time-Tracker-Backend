@@ -1,4 +1,4 @@
-use super::{authenticate_active_bearer, bad_request, internal_error};
+use super::{authenticate_active_bearer, authenticate_writable_bearer, bad_request, internal_error};
 use crate::db::{
     notes::{self, Snapshot, Update},
     AppState,
@@ -22,7 +22,7 @@ pub(super) async fn upload(
     headers: HeaderMap,
     Json(update): Json<Update>,
 ) -> Result<Json<Snapshot>, (StatusCode, String)> {
-    let device = authenticate_active_bearer(&state.pool, &headers).await?;
+    let device = authenticate_writable_bearer(&state.pool, &headers).await?;
     if update.base_revision < 0
         || update.operation_id.is_empty()
         || update.operation_id.len() > 128

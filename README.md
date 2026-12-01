@@ -37,3 +37,17 @@ version tag matching Cargo.toml. Configure the repository's
 Time Tracker Desktop's updater public key. The first managed package version is
 `v0.2.0`. Update the pinned package version in Desktop when releasing a new
 managed backend version.
+
+## Read-only integrations
+
+From the server's working directory, run `Time-Tracker-Backend.exe --provision-reader <credential-file>`
+to create an approved Life Game reader UUID and token. The file must not exist already;
+keep it outside version control and private. The integration sends `Authorization: Bearer <token>`
+and `X-Device-UUID: <uuid>` on GET requests. Admin approval/revocation still controls access.
+
+`GET /v1/reader/time-blocks?start=<unix-seconds>&end=<exclusive-unix-seconds>&after=<cursor>`
+returns up to 5000 overlapping blocks plus `next_cursor`; keep paging until it is null.
+Only active tracker devices contribute, excluding AI and read-only integration devices.
+Manual entries use the existing paginated `GET /v1/manual/entries?after=<id>` endpoint.
+Read-only credentials are refused by every data mutation endpoint, including upload, sync/deletion,
+AFK, notes, manual timer/entry and project writes. Normal tracker permissions are unchanged.

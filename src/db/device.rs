@@ -19,6 +19,8 @@ pub struct Device {
     /// Reserved for the local Codex integration. Normal tracker devices can
     /// never use the AI data-export endpoint.
     pub is_ai_assistant: bool,
+    /// Integration credentials may read, but cannot mutate tracker data.
+    pub read_only: bool,
 }
 #[derive(Debug, Serialize, Deserialize, FromRow, Clone)]
 pub struct PubDevice {
@@ -34,7 +36,7 @@ impl Device {
         let uuid = Uuid::new_v4().to_string();
         let hash_token= hash_token(&token);
 
-        Ok(Self{uuid,hash_token,name,last_sync_id:0,last_log_received_at:None,is_active:false,is_ai_assistant:false})
+        Ok(Self{uuid,hash_token,name,last_sync_id:0,last_log_received_at:None,is_active:false,is_ai_assistant:false,read_only:false})
     }
 }
 
@@ -63,7 +65,8 @@ pub async fn create_devices_table(
             last_sync_id INTEGER NOT NULL DEFAULT 0,
             last_log_received_at INTEGER,
             is_active INTEGER NOT NULL DEFAULT 0,
-            is_ai_assistant INTEGER NOT NULL DEFAULT 0
+            is_ai_assistant INTEGER NOT NULL DEFAULT 0,
+            read_only INTEGER NOT NULL DEFAULT 0
         )",
     )
         .execute(pool)
@@ -91,15 +94,21 @@ pub async fn ensure_devices_schema(pool: &SqlitePool) -> Result<(), sqlx::Error>
             .execute(pool)
             .await?;
     }
+    if !columns.iter().any(|column| column == "read_only") {
+        sqlx::query("ALTER TABLE devices ADD COLUMN read_only INTEGER NOT NULL DEFAULT 0")
+            .execute(pool)
+            .await?;
+    }
     Ok(())
 }
 
 pub async fn insert_device(pool:&SqlitePool, device:Device)->Result<()>{
-    sqlx::query("insert into devices (uuid, hash_token, name, is_active) values (?, ?, ?, ?)")
+    sqlx::query("insert into devices (uuid, hash_token, name, is_active, read_only) values (?, ?, ?, ?, ?)")
         .bind(device.uuid)
         .bind(device.hash_token)
         .bind(device.name)
         .bind(device.is_active)
+        .bind(device.read_only)
         .execute(pool)
         .await?;
     Ok(())

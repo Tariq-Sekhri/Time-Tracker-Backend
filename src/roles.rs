@@ -105,5 +105,5 @@ pub async fn info(State(state): State<AppState>) -> Result<Json<serde_json::Valu
         .fetch_one(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(serde_json::json!({"id": id, "device_roles": true})))
+    Ok(Json(serde_json::json!({"id": id, "device_roles": true, "full_sync": true})))
 }

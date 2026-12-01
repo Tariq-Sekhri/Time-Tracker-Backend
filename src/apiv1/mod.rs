@@ -2,6 +2,8 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 mod afk;
 mod manual;
 mod notes;
+mod reader;
+mod rules;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::{Json, Router};
 use axum::routing::{get, post};
@@ -56,7 +58,7 @@ async fn register(State(state):State<AppState>,Json(pay_load):Json<RegisterPaylo
 
 
 async fn upload_all_logs(State(state): State<AppState>, Json(payload): Json<LogPayload>) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_active(&state.pool, payload.token).await?;
+    let device = authenticate_writable(&state.pool, payload.token).await?;
     require_logger(&state.pool, &device).await?;
     let device_uuid = device.uuid;
     let logs = payload.logs;
@@ -118,7 +120,7 @@ async fn sync(
     State(state): State<AppState>,
     Json(payload): Json<SyncPayload>,
 ) -> Result<StatusCode, (StatusCode, String)> {
-    let device = authenticate_active(&state.pool, payload.token).await?;
+    let device = authenticate_writable(&state.pool, payload.token).await?;
 
     require_logger(&state.pool, &device).await?;
     let device_uuid = device.uuid;
@@ -363,6 +365,8 @@ pub fn v1_router(db:SqlitePool)->Router{
         .route("/devices/", get(get_devices_logs).post(get_devices_logs))
         .route("/devices/{device_uuid}", get(get_device_logs))
         .route("/ai/time-blocks", get(get_ai_time_blocks))
+        .route("/reader/time-blocks", get(reader::time_blocks))
+        .route("/rules", get(rules::download).post(rules::upload))
         .layer(cors)
         .route("/notes", get(notes::download).post(notes::upload))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
@@ -415,7 +419,28 @@ async fn authenticate_active_bearer(
         .and_then(|value| value.strip_prefix("Bearer "))
         .filter(|token| !token.is_empty())
         .ok_or_else(|| (StatusCode::UNAUTHORIZED, "missing bearer token".to_string()))?;
-    authenticate_active(pool, token.to_string()).await
+    let device = authenticate_active(pool, token.to_string()).await?;
+    if device.read_only
+        && headers.get("x-device-uuid").and_then(|v| v.to_str().ok()) != Some(device.uuid.as_str())
+    {
+        return Err((StatusCode::FORBIDDEN, "reader UUID does not match token".into()));
+    }
+    Ok(device)
+}
+
+fn require_writable(device: Device) -> Result<Device, (StatusCode, String)> {
+    if device.read_only {
+        return Err((StatusCode::FORBIDDEN, "read-only device cannot upload or modify data".into()));
+    }
+    Ok(device)
+}
+
+async fn authenticate_writable(pool: &SqlitePool, token: String) -> Result<Device, (StatusCode, String)> {
+    require_writable(authenticate_active(pool, token).await?)
+}
+
+async fn authenticate_writable_bearer(pool: &SqlitePool, headers: &HeaderMap) -> Result<Device, (StatusCode, String)> {
+    require_writable(authenticate_active_bearer(pool, headers).await?)
 }
 
 async fn authenticate_ai_assistant_bearer(
