@@ -49,5 +49,16 @@ and `X-Device-UUID: <uuid>` on GET requests. Admin approval/revocation still con
 returns up to 5000 overlapping blocks plus `next_cursor`; keep paging until it is null.
 Only active tracker devices contribute, excluding AI and read-only integration devices.
 Manual entries use the existing paginated `GET /v1/manual/entries?after=<id>` endpoint.
+
+`GET /v1/reader/category-totals?boundaries=<t0>,<t1>,...,<tn>[&category=<name>]...[&manual=false]`
+returns seconds per top-level category for each bucket `[t_i, t_{i+1})`:
+`{"buckets":[{"start":t0,"end":t1,"categories":{"MCR3U":2340}}],"synced_through":<latest block end or null>,"rules_revision":<n>}`.
+Boundaries are ascending unix seconds chosen by the client (local day/week edges), 2–401 values
+spanning at most 400 days. `category` is repeatable and case-insensitive; `manual` defaults to true.
+Classification uses the rules synced to the server (`GET /v1/rules`), with the desktop statistics
+semantics: skipped apps are dropped, the highest-priority matching rule wins, subcategories roll up,
+unmatched titles count as Miscellaneous, manual entries count toward their top-level project
+(or Uncategorized), overlapping samples are summed, and every sample is clipped to its bucket.
+`rules_revision` is 0 until a desktop has synced its rules.
 Read-only credentials are refused by every data mutation endpoint, including upload, sync/deletion,
 AFK, notes, manual timer/entry and project writes. Normal tracker permissions are unchanged.

@@ -4,6 +4,7 @@ mod manual;
 mod notes;
 mod reader;
 mod rules;
+mod totals;
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::{Json, Router};
 use axum::routing::{get, post};
@@ -370,6 +371,7 @@ pub fn v1_router(db:SqlitePool)->Router{
         .route("/devices/{device_uuid}", get(get_device_logs))
         .route("/ai/time-blocks", get(get_ai_time_blocks))
         .route("/reader/time-blocks", get(reader::time_blocks))
+        .route("/reader/category-totals", get(totals::category_totals))
         .route("/rules", get(rules::download).post(rules::upload))
         .layer(cors)
         .route("/notes", get(notes::download).post(notes::upload))
