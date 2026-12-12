@@ -98,7 +98,7 @@ pub async fn put_timer(
     device: &str,
     timer: &Timer,
 ) -> Result<Option<PutTimer>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let finished: bool =
         sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM manual_entries WHERE session_id=?1 UNION ALL SELECT 1 FROM manual_cancelled_sessions WHERE session_id=?1)")
             .bind(&timer.session_id)
@@ -210,7 +210,10 @@ pub async fn get_projects(pool: &SqlitePool) -> Result<Vec<Project>, sqlx::Error
 
 /// Merges a device's project list; projects are matched by name across devices.
 pub async fn put_projects(pool: &SqlitePool, projects: &[Project]) -> Result<bool, sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    if projects.is_empty() {
+        return Ok(false);
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     let mut changed = false;
     for project in projects {
         changed |= sqlx::query(

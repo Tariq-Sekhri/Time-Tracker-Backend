@@ -6,7 +6,7 @@ mod admin;
 mod log;
 
 use axum::{Router};
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::net::SocketAddr;
 use std::str::FromStr;
 use std::time::Duration;
@@ -28,7 +28,10 @@ async fn main() -> Result<()> {
     let db_options = SqliteConnectOptions::from_str(DATABASE_URL)?
         .create_if_missing(true)
         .foreign_keys(true)
-        .busy_timeout(Duration::from_secs(5));
+        .journal_mode(SqliteJournalMode::Wal)
+        .synchronous(SqliteSynchronous::Normal)
+        .busy_timeout(Duration::from_secs(15))
+        .pragma("cache_size", "-16000");
     let db = SqlitePoolOptions::new()
         .max_connections(10)
         .connect_with(db_options)

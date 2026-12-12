@@ -61,7 +61,10 @@ pub async fn upload(
     device: &str,
     evidence: &[Evidence],
 ) -> Result<(), sqlx::Error> {
-    let mut tx = pool.begin().await?;
+    if evidence.is_empty() {
+        return Ok(());
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await?;
     for e in evidence {
         sqlx::query("INSERT OR IGNORE INTO afk_configurations(settings_json) VALUES (?)")
             .bind(&e.settings_json)

@@ -34,7 +34,14 @@ pub async fn create_log_table(pool: &SqlitePool) -> Result<()> {
 }
 
 pub async fn ensure_logs_schema(pool: &SqlitePool) -> Result<()> {
-    migrate_logs_composite_primary_key(pool).await
+    migrate_logs_composite_primary_key(pool).await?;
+    sqlx::query(
+        "CREATE INDEX IF NOT EXISTS idx_logs_end_time
+         ON logs(timestamp + duration, timestamp, duration)",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
 }
 
 async fn migrate_logs_composite_primary_key(pool: &SqlitePool) -> Result<()> {

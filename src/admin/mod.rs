@@ -346,7 +346,7 @@ async fn delete_device(
     State(state): State<AppState>,
     Path(uuid): Path<String>,
 ) -> Result<Redirect, (StatusCode, String)> {
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.map_err(internal_error)?;
     sqlx::query("DELETE FROM logs WHERE device_uuid = ?")
         .bind(&uuid)
         .execute(&mut *tx)

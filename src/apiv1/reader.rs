@@ -28,6 +28,16 @@ pub(super) struct Page {
     next_cursor: Option<i64>,
 }
 
+const TIME_BLOCKS_QUERY: &str =
+    "SELECT l.rowid AS cursor, l.app, l.timestamp AS started_at, l.duration AS duration_seconds
+     FROM logs l JOIN devices d ON d.uuid=l.device_uuid
+     WHERE l.rowid IN (
+         SELECT rowid FROM logs INDEXED BY idx_logs_end_time
+         WHERE timestamp+duration>?1 AND timestamp<?2 AND duration>0 AND rowid>?3
+     )
+       AND d.is_active=1 AND d.is_ai_assistant=0 AND d.read_only=0
+     ORDER BY l.rowid LIMIT ?4";
+
 pub(super) async fn time_blocks(
     State(state): State<AppState>, headers: HeaderMap, Query(range): Query<Range>,
 ) -> Result<Json<Page>, (StatusCode, String)> {
@@ -40,14 +50,10 @@ pub(super) async fn time_blocks(
     }
     // Include blocks crossing the start boundary. A cursor avoids silent
     // truncation and remains stable when old logs are uploaded out of order.
-    let blocks = sqlx::query_as::<_, Block>(
-        "SELECT l.rowid AS cursor, l.app, l.timestamp AS started_at, l.duration AS duration_seconds
-         FROM logs l JOIN devices d ON d.uuid=l.device_uuid
-         WHERE l.rowid>? AND l.timestamp<? AND l.timestamp+l.duration>?
-           AND l.duration>0 AND d.is_active=1 AND d.is_ai_assistant=0 AND d.read_only=0
-         ORDER BY l.rowid LIMIT ?"
-    )
-        .bind(range.after).bind(range.end).bind(range.start).bind(PAGE_SIZE as i64)
+    // Force the covering expression index so recent-window queries avoid
+    // scanning the full logs table in rowid order.
+    let blocks = sqlx::query_as::<_, Block>(TIME_BLOCKS_QUERY)
+        .bind(range.start).bind(range.end).bind(range.after).bind(PAGE_SIZE as i64)
         .fetch_all(&state.pool).await.map_err(internal_error)?;
     let next_cursor = if blocks.len() == PAGE_SIZE { blocks.last().map(|b| b.cursor) } else { None };
     Ok(Json(Page { blocks, next_cursor }))
@@ -133,5 +139,74 @@ mod tests {
             .header("Authorization", "Bearer reader-token").header("x-device-uuid", &uuid)
             .body(Body::empty()).unwrap()).await.unwrap();
         assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn reader_uses_covering_end_time_index_and_filters_devices() {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new().max_connections(1)
+            .connect("sqlite::memory:").await.unwrap();
+        check_state(&pool).await.unwrap();
+
+        let explain = sqlx::AssertSqlSafe(format!("EXPLAIN QUERY PLAN {TIME_BLOCKS_QUERY}"));
+        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(explain)
+            .bind(100_i64).bind(200_i64).bind(0_i64).bind(PAGE_SIZE as i64)
+            .fetch_all(&pool).await.unwrap();
+        assert!(
+            plan.iter().any(|(_, _, _, detail)| detail.contains("COVERING INDEX idx_logs_end_time")),
+            "unexpected query plan: {plan:?}"
+        );
+
+        let mut reader = Device::new("Reader".into(), &"reader-token".into()).unwrap();
+        reader.is_active = true;
+        reader.read_only = true;
+        let reader_uuid = reader.uuid.clone();
+        insert_device(&pool, reader).await.unwrap();
+
+        let mut active = Device::new("Active".into(), &"active-token".into()).unwrap();
+        active.is_active = true;
+        let active_uuid = active.uuid.clone();
+        insert_device(&pool, active).await.unwrap();
+
+        let inactive = Device::new("Inactive".into(), &"inactive-token".into()).unwrap();
+        let inactive_uuid = inactive.uuid.clone();
+        insert_device(&pool, inactive).await.unwrap();
+
+        let mut ai = Device::new("AI".into(), &"ai-token".into()).unwrap();
+        ai.is_active = true;
+        ai.is_ai_assistant = true;
+        let ai_uuid = ai.uuid.clone();
+        sqlx::query("INSERT INTO devices (uuid, hash_token, name, is_active, is_ai_assistant, read_only) VALUES (?, ?, ?, 1, 1, 0)")
+            .bind(&ai_uuid).bind(&ai.hash_token).bind(&ai.name).execute(&pool).await.unwrap();
+
+        for (id, uuid, app, ts, dur) in [
+            (1, active_uuid.as_str(), "Boundary", 90, 20),
+            (2, active_uuid.as_str(), "Inside", 150, 30),
+            (3, active_uuid.as_str(), "ZeroDur", 150, 0),
+            (4, active_uuid.as_str(), "Before", 50, 50),
+            (5, active_uuid.as_str(), "After", 200, 10),
+            (1, inactive_uuid.as_str(), "InactiveApp", 150, 30),
+            (1, ai_uuid.as_str(), "AiApp", 150, 30),
+            (1, reader_uuid.as_str(), "ReaderApp", 150, 30),
+        ] {
+            sqlx::query("INSERT INTO logs(id,device_uuid,app,timestamp,duration) VALUES(?,?,?,?,?)")
+                .bind(id).bind(uuid).bind(app).bind(ts).bind(dur).execute(&pool).await.unwrap();
+        }
+
+        let mut headers = HeaderMap::new();
+        headers.insert("Authorization", "Bearer reader-token".parse().unwrap());
+        headers.insert("x-device-uuid", reader_uuid.parse().unwrap());
+
+        let Json(page1) = time_blocks(
+            State(AppState { pool: pool.clone() }), headers.clone(), Query(Range { start: 100, end: 200, after: 0 }),
+        ).await.unwrap();
+        let apps: Vec<&str> = page1.blocks.iter().map(|b| b.app.as_str()).collect();
+        assert_eq!(apps, vec!["Boundary", "Inside"]);
+        assert!(page1.next_cursor.is_none());
+
+        let Json(page2) = time_blocks(
+            State(AppState { pool }), headers, Query(Range { start: 100, end: 200, after: page1.blocks[0].cursor }),
+        ).await.unwrap();
+        let apps2: Vec<&str> = page2.blocks.iter().map(|b| b.app.as_str()).collect();
+        assert_eq!(apps2, vec!["Inside"]);
     }
 }

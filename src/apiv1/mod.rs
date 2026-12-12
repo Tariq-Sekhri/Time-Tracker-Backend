@@ -69,7 +69,7 @@ async fn upload_all_logs(State(state): State<AppState>, Json(payload): Json<LogP
     let logs_len = logs.len();
     let highest_log_id = logs.iter().map(|log| log.id).max().unwrap();
 
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.map_err(internal_error)?;
 
     for log in logs {
         sqlx::query(
@@ -130,10 +130,14 @@ async fn sync(
         payload.logs.len(),
         payload.deleted_log_ids.len()
     );
+    if payload.logs.is_empty() && payload.deleted_log_ids.is_empty() {
+        info!("sync complete device={} (no log updates)", device_uuid);
+        return Ok(StatusCode::OK);
+    }
 
     let highest_log_id = payload.logs.iter().map(|log| log.id).max();
 
-    let mut tx = state.pool.begin().await.map_err(internal_error)?;
+    let mut tx = state.pool.begin_with("BEGIN IMMEDIATE").await.map_err(internal_error)?;
 
     for log in payload.logs {
         sqlx::query(
