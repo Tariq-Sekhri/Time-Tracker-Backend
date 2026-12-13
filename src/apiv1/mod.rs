@@ -2,6 +2,7 @@ use axum::extract::{DefaultBodyLimit, Path, Query, State};
 mod afk;
 mod manual;
 mod notes;
+mod perf;
 mod reader;
 mod rules;
 mod totals;
@@ -375,6 +376,7 @@ pub fn v1_router(db:SqlitePool)->Router{
         .route("/rules", get(rules::download).post(rules::upload))
         .layer(cors)
         .route("/notes", get(notes::download).post(notes::upload))
+        .route("/perf", get(perf::report).post(perf::upload))
         .layer(DefaultBodyLimit::max(100 * 1024 * 1024))
         .with_state(AppState { pool: db })
 

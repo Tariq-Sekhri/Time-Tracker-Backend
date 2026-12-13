@@ -4,6 +4,7 @@ pub mod afk;
 pub mod manual;
 pub mod notes;
 pub mod rules;
+pub mod perf;
 
 
 use sqlx::{SqlitePool};
@@ -27,5 +28,6 @@ pub async fn check_state(pool: &SqlitePool)-> anyhow::Result<()> {
     manual::ensure_schema(pool).await?;
     notes::ensure_schema(pool).await?;
     rules::ensure_schema(pool).await?;
+    perf::ensure_schema(pool).await?;
     Ok(())
 }

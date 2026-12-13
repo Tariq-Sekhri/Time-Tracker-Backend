@@ -41,6 +41,7 @@ pub async fn router(state: AppState, admin_password: String) -> Result<Router, s
         .route("/logs", get(list_logs))
         .route("/logs/{device_uuid}/{id}", get(edit_log_page).post(update_log))
         .route("/logs/{device_uuid}/{id}/delete", post(delete_log))
+        .route("/perf", get(perf_page))
         .route("/logout", post(logout))
         .with_state(state)
         .layer(middleware::from_fn_with_state(
@@ -542,10 +543,75 @@ async fn delete_log(
     Ok(Redirect::to("/admin/logs"))
 }
 
+#[derive(Deserialize)]
+struct PerfQuery {
+    hours: Option<i64>,
+    name: Option<String>,
+    device_uuid: Option<String>,
+}
+
+async fn perf_page(
+    State(state): State<AppState>,
+    Query(query): Query<PerfQuery>,
+) -> Result<Html<String>, (StatusCode, String)> {
+    let hours = query.hours.unwrap_or(24).clamp(1, 24 * 365);
+    let since_ms = Utc::now().timestamp_millis() - hours * 3_600_000;
+    let name = query.name.clone().filter(|n| !n.trim().is_empty());
+    let device_uuid = query.device_uuid.clone().filter(|d| !d.trim().is_empty());
+    let report = crate::db::perf::report(
+        &state.pool,
+        &crate::db::perf::Filter { since_ms: Some(since_ms), until_ms: None, device_uuid: device_uuid.clone(), name: name.clone(), limit: Some(50) },
+    )
+    .await
+    .map_err(internal_error)?;
+    let when = |ms: i64| {
+        DateTime::<Utc>::from_timestamp_millis(ms)
+            .map(|t| t.with_timezone(&Local).format("%b %-d %H:%M:%S").to_string())
+            .unwrap_or_default()
+    };
+    let mut summary = String::new();
+    for s in &report.summary {
+        summary.push_str(&format!(
+            "<tr><td><a href=\"/admin/perf?hours={hours}&name={}\">{}</a></td><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{:.0}</td><td>{:.0}</td><td>{}</td></tr>",
+            esc(&s.name), esc(&s.name), esc(&s.device_name), s.count, s.failed, s.p50_ms, s.p95_ms, s.max_ms, when(s.last_at_ms),
+        ));
+    }
+    let detail = |rows: &[crate::db::perf::Row]| {
+        let mut out = String::new();
+        for r in rows {
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{:.0}</td><td>{}</td><td class=\"uuid\">{}</td><td class=\"uuid\">{}</td></tr>",
+                when(r.at_ms), esc(&r.name), esc(r.device_name.as_deref().unwrap_or(&r.device_uuid)), r.total_ms,
+                esc(r.status.as_deref().unwrap_or("")), esc(&r.stages), esc(&r.notes),
+            ));
+        }
+        out
+    };
+    let head = "<tr><th>at</th><th>name</th><th>device</th><th>ms</th><th>status</th><th>stages</th><th>notes</th></tr>";
+    Ok(Html(page(
+        "Performance",
+        &format!(
+            "<h1>Performance</h1>\
+            <form method=\"get\" action=\"/admin/perf\" class=\"actions\">\
+            <label>Hours<input name=\"hours\" value=\"{hours}\" size=\"5\"></label>\
+            <label>Name (end with * for prefix)<input name=\"name\" value=\"{}\"></label>\
+            <label>Device UUID<input name=\"device_uuid\" value=\"{}\"></label>\
+            <button type=\"submit\">Filter</button><a href=\"/admin/perf\">clear</a></form>\
+            <h2>Summary (by p95)</h2><table><tr><th>name</th><th>device</th><th>count</th><th>failed</th><th>p50 ms</th><th>p95 ms</th><th>max ms</th><th>last</th></tr>{summary}</table>\
+            <h2>Slowest</h2><table>{head}{}</table>\
+            <h2>Recent</h2><table>{head}{}</table>",
+            esc(name.as_deref().unwrap_or("")),
+            esc(device_uuid.as_deref().unwrap_or("")),
+            detail(&report.slowest),
+            detail(&report.recent),
+        ),
+    )))
+}
+
 fn page(title: &str, body: &str) -> String {
     format!(
         "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title>{style}</head><body>\
-        <header><nav><strong>Time Tracker Admin</strong><span><a href=\"/admin/devices\">Devices</a><a href=\"/admin/logs\">Logs</a><form method=\"post\" action=\"/admin/logout\"><button class=\"link\" type=\"submit\">Log out</button></form></span></nav></header>\
+        <header><nav><strong>Time Tracker Admin</strong><span><a href=\"/admin/devices\">Devices</a><a href=\"/admin/logs\">Logs</a><a href=\"/admin/perf\">Performance</a><form method=\"post\" action=\"/admin/logout\"><button class=\"link\" type=\"submit\">Log out</button></form></span></nav></header>\
         <main>{body}</main>\
         </body></html>",
         title = esc(title),
