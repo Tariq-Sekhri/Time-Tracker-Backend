@@ -8,7 +8,6 @@ use axum::{
     routing::{get, post},
 };
 use serde::{Deserialize, Serialize};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use tokio::{net::TcpListener, sync::watch};
 
 use crate::{
@@ -73,20 +72,9 @@ pub async fn run() -> anyhow::Result<()> {
         )
     };
     let admin = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
-    let db = SqlitePoolOptions::new()
-        .max_connections(10)
-        .connect_with(
-            SqliteConnectOptions::new()
-                .filename("server.db")
-                .create_if_missing(true)
-                .foreign_keys(true)
-                .journal_mode(SqliteJournalMode::Wal)
-                .synchronous(SqliteSynchronous::Normal)
-                .busy_timeout(std::time::Duration::from_secs(15))
-                .pragma("cache_size", "-16000"),
-        )
-        .await?;
+    let db = crate::db::open_pool().await?;
     check_state(&db).await?;
+    crate::memory::reserve();
 
     let (stop, stopped) = watch::channel(false);
     let api_routes = Router::new().nest("/v1", v1_router(db.clone()));
@@ -169,6 +157,7 @@ async fn set_active(
         .execute(&admin.server.pool)
         .await
         .map_err(internal_error)?;
+    crate::cache::invalidate();
     Ok(if updated.rows_affected() == 0 {
         StatusCode::NOT_FOUND
     } else {

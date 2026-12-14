@@ -21,7 +21,7 @@ impl Role {
     }
 }
 
-#[derive(Debug, Serialize, sqlx::FromRow)]
+#[derive(Clone, Debug, Serialize, sqlx::FromRow)]
 pub struct ListedDevice {
     pub uuid: String,
     pub name: String,
@@ -101,8 +101,7 @@ pub async fn list(pool: &SqlitePool, active_only: bool) -> Result<Vec<ListedDevi
 }
 
 pub async fn info(State(state): State<AppState>) -> Result<Json<serde_json::Value>, StatusCode> {
-    let id: String = sqlx::query_scalar("SELECT id FROM server_identity")
-        .fetch_one(&state.pool)
+    let id = crate::cache::server_id(&state.pool)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(serde_json::json!({"id": id, "device_roles": true, "full_sync": true})))

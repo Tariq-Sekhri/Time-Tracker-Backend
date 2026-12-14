@@ -304,6 +304,7 @@ async fn set_device_active(
         .execute(&state.pool)
         .await
         .map_err(internal_error)?;
+    crate::cache::invalidate();
     if result.rows_affected() == 0 {
         return Err(not_found("device not found"));
     }
@@ -334,6 +335,7 @@ async fn update_device(
         .execute(&state.pool)
         .await
         .map_err(internal_error)?;
+    crate::cache::invalidate();
 
     if result.rows_affected() == 0 {
         return Err(not_found("device not found"));
@@ -363,6 +365,7 @@ async fn delete_device(
         return Err(not_found("device not found"));
     }
     tx.commit().await.map_err(internal_error)?;
+    crate::cache::invalidate();
 
     info!("admin deleted device uuid={}", uuid);
     Ok(Redirect::to("/admin/devices"))

@@ -48,7 +48,7 @@ pub fn generate_auth_token() -> Result<String> {
 
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
-fn hash_token(token: &str) -> String {
+pub(crate) fn hash_token(token: &str) -> String {
     let hash = Sha256::digest(token.as_bytes());
 
     URL_SAFE_NO_PAD.encode(hash)

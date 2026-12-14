@@ -4,17 +4,16 @@ mod db;
 mod apiv1;
 mod admin;
 mod log;
+mod cache;
+mod memory;
 
 use axum::{Router};
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
 use std::net::SocketAddr;
-use std::str::FromStr;
-use std::time::Duration;
 use anyhow::{Context, Result};
 
 use crate::admin::router as admin_router;
 use crate::apiv1::v1_router;
-use crate::db::{check_state, AppState, DATABASE_URL};
+use crate::db::{check_state, open_pool, AppState, DATABASE_URL};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -25,17 +24,7 @@ async fn main() -> Result<()> {
     info!("Logger initialized (logs/info.log, logs/error.log)");
 
     info!("Connecting to database at {}", DATABASE_URL);
-    let db_options = SqliteConnectOptions::from_str(DATABASE_URL)?
-        .create_if_missing(true)
-        .foreign_keys(true)
-        .journal_mode(SqliteJournalMode::Wal)
-        .synchronous(SqliteSynchronous::Normal)
-        .busy_timeout(Duration::from_secs(15))
-        .pragma("cache_size", "-16000");
-    let db = SqlitePoolOptions::new()
-        .max_connections(10)
-        .connect_with(db_options)
-        .await?;
+    let db = open_pool().await?;
     info!("Database connection pool ready (max_connections=10)");
     check_state(&db).await?;
     info!("Database schema verified");
@@ -71,6 +60,8 @@ async fn main() -> Result<()> {
     if admin_password.trim().is_empty() {
         anyhow::bail!("TIME_TRACKER_ADMIN_PASSWORD cannot be empty");
     }
+
+    memory::reserve();
 
     let app_state = AppState { pool: db };
     let app = Router::new()

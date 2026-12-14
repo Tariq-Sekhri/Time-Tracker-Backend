@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sqlx::SqlitePool;
 use tower_http::cors::{Any, CorsLayer};
 use crate::db::{AppState, device::Device, log::Log};
-use crate::db::device::{generate_auth_token, get_device_by_raw_token, mark_log_received, update_last_sync_id, PubDevice};
+use crate::db::device::{generate_auth_token, mark_log_received, update_last_sync_id, PubDevice};
 use crate::{error, info};
 use anyhow::Result;
 use sqlx::Error as SqlxError;
@@ -126,16 +126,15 @@ async fn sync(
 
     require_logger(&state.pool, &device).await?;
     let device_uuid = device.uuid;
+    if payload.logs.is_empty() && payload.deleted_log_ids.is_empty() {
+        return Ok(StatusCode::OK);
+    }
     info!(
         "sync device={} incoming_logs={} deleted_ids={}",
         device_uuid,
         payload.logs.len(),
         payload.deleted_log_ids.len()
     );
-    if payload.logs.is_empty() && payload.deleted_log_ids.is_empty() {
-        info!("sync complete device={} (no log updates)", device_uuid);
-        return Ok(StatusCode::OK);
-    }
 
     let highest_log_id = payload.logs.iter().map(|log| log.id).max();
 
@@ -186,8 +185,6 @@ async fn sync(
 
     if let Some(highest_log_id) = highest_log_id {
         info!("sync complete device={} last_sync_id={}", device_uuid, highest_log_id);
-    } else {
-        info!("sync complete device={} (no log updates)", device_uuid);
     }
 
     Ok(StatusCode::OK)
@@ -196,7 +193,7 @@ async fn sync(
 
 
 async fn require_logger(pool: &SqlitePool, device: &Device) -> Result<(), (StatusCode, String)> {
-    if !crate::roles::is_logger(pool, &device.uuid).await.map_err(internal_error)? {
+    if !crate::cache::is_logger(pool, &device.uuid).await.map_err(internal_error)? {
         return Err((StatusCode::FORBIDDEN, "Only logger devices can upload activity".into()));
     }
     Ok(())
@@ -207,8 +204,7 @@ async fn get_devices(
     headers: HeaderMap,
 ) -> Result<(StatusCode, Json<Vec<crate::roles::ListedDevice>>), (StatusCode, String)> {
     authenticate_active_bearer(&state.pool, &headers).await?;
-    let devices = crate::roles::list(&state.pool, true).await.map_err(internal_error)?;
-    info!("get_devices returned {} device(s)", devices.len());
+    let devices = crate::cache::active_devices(&state.pool).await.map_err(internal_error)?;
     Ok((StatusCode::OK, Json(devices)))
 }
 #[derive(Deserialize)]
@@ -253,7 +249,9 @@ async fn get_device_logs(
             .map_err(internal_error)?
     };
 
-    info!("get_device_logs device={} returned {} log(s)", device_uuid, logs.len());
+    if !logs.is_empty() {
+        info!("get_device_logs device={} returned {} log(s)", device_uuid, logs.len());
+    }
     Ok((StatusCode::OK, Json(logs)))
 }
 
@@ -279,7 +277,9 @@ async fn get_devices_logs(
         .map_err(internal_error)?);
     }
 
-    info!("get_device_logs devices={:?} returned {} log(s)",devices.into_iter().map(|device| device.name), logs.len());
+    if !logs.is_empty() {
+        info!("get_devices_logs devices={} returned {} log(s)", devices.len(), logs.len());
+    }
     Ok((StatusCode::OK, Json(logs)))
 }
 
@@ -393,7 +393,7 @@ fn bad_request(message: &str) -> (StatusCode, String) {
 }
 
 async fn authenticate(pool: &SqlitePool, token: String) -> Result<Device, (StatusCode, String)> {
-    get_device_by_raw_token(pool, token)
+    crate::cache::device_by_token(pool, token)
         .await
         .map_err(|err| {
             if matches!(err, SqlxError::RowNotFound) {
