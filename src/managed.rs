@@ -3,10 +3,11 @@ use std::{net::Ipv4Addr, path::Path};
 use anyhow::Context;
 use axum::{
     Json, Router,
-    extract::{Path as RoutePath, State},
+    extract::{Path as RoutePath, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
+use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, sync::watch};
 
@@ -62,7 +63,7 @@ pub async fn run() -> anyhow::Result<()> {
     let api = TcpListener::bind((config.address, config.port))
         .await
         .context("Could not open the sync port on the selected network interface")?;
-    let local_api = if config.address == Ipv4Addr::LOCALHOST {
+    let local_api = if config.address == Ipv4Addr::LOCALHOST || config.address.is_unspecified() {
         None
     } else {
         Some(
@@ -81,7 +82,11 @@ pub async fn run() -> anyhow::Result<()> {
     let admin_routes = Router::new()
         .route("/health", get(health))
         .route("/devices", get(devices))
-        .route("/devices/{uuid}", post(set_active))
+        .route("/devices/{uuid}", post(set_active).delete(delete_device))
+        .route("/devices/{uuid}/update", post(update_device))
+        .route("/logs", get(list_logs))
+        .route("/logs/{device_uuid}/{id}", post(update_log).delete(delete_log))
+        .route("/perf", get(perf_report))
         .route("/backup", post(backup))
         .route("/stop", post(shutdown))
         .with_state(Admin {
@@ -163,6 +168,190 @@ async fn set_active(
     } else {
         StatusCode::NO_CONTENT
     })
+}
+
+#[derive(Deserialize)]
+struct DeviceUpdate {
+    name: String,
+    last_sync_id: i64,
+}
+
+async fn update_device(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    RoutePath(uuid): RoutePath<String>,
+    Json(update): Json<DeviceUpdate>,
+) -> Result<StatusCode, StatusCode> {
+    admin.authorize(&headers)?;
+    let name = update.name.trim();
+    if name.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let updated = sqlx::query("UPDATE devices SET name = ?, last_sync_id = ? WHERE uuid = ?")
+        .bind(name)
+        .bind(update.last_sync_id)
+        .bind(uuid)
+        .execute(&admin.server.pool)
+        .await
+        .map_err(internal_error)?;
+    crate::cache::invalidate();
+    Ok(if updated.rows_affected() == 0 {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::NO_CONTENT
+    })
+}
+
+async fn delete_device(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    RoutePath(uuid): RoutePath<String>,
+) -> Result<StatusCode, StatusCode> {
+    admin.authorize(&headers)?;
+    let mut tx = admin
+        .server
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(internal_error)?;
+    sqlx::query("DELETE FROM logs WHERE device_uuid = ?")
+        .bind(&uuid)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    let deleted = sqlx::query("DELETE FROM devices WHERE uuid = ?")
+        .bind(&uuid)
+        .execute(&mut *tx)
+        .await
+        .map_err(internal_error)?;
+    if deleted.rows_affected() == 0 {
+        return Err(StatusCode::NOT_FOUND);
+    }
+    tx.commit().await.map_err(internal_error)?;
+    crate::cache::invalidate();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    device_uuid: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn list_logs(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    Query(query): Query<LogsQuery>,
+) -> Result<Json<Vec<crate::db::log::Log>>, StatusCode> {
+    admin.authorize(&headers)?;
+    let limit = query.limit.unwrap_or(200).clamp(1, 2000);
+    let logs: Vec<crate::db::log::Log> =
+        if let Some(device_uuid) = query.device_uuid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            sqlx::query_as(
+                "SELECT id, device_uuid, app, timestamp, duration FROM logs \
+                 WHERE device_uuid = ? ORDER BY timestamp DESC LIMIT ?",
+            )
+            .bind(device_uuid)
+            .bind(limit)
+            .fetch_all(&admin.server.pool)
+            .await
+            .map_err(internal_error)?
+        } else {
+            sqlx::query_as(
+                "SELECT id, device_uuid, app, timestamp, duration FROM logs \
+                 ORDER BY timestamp DESC LIMIT ?",
+            )
+            .bind(limit)
+            .fetch_all(&admin.server.pool)
+            .await
+            .map_err(internal_error)?
+        };
+    Ok(Json(logs))
+}
+
+#[derive(Deserialize)]
+struct LogUpdate {
+    app: String,
+    timestamp: i64,
+    duration: i64,
+}
+
+async fn update_log(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    RoutePath((device_uuid, id)): RoutePath<(String, i64)>,
+    Json(update): Json<LogUpdate>,
+) -> Result<StatusCode, StatusCode> {
+    admin.authorize(&headers)?;
+    let app = update.app.trim();
+    if app.is_empty() || update.duration < 0 {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let updated = sqlx::query(
+        "UPDATE logs SET app = ?, timestamp = ?, duration = ? WHERE device_uuid = ? AND id = ?",
+    )
+    .bind(app)
+    .bind(update.timestamp)
+    .bind(update.duration)
+    .bind(&device_uuid)
+    .bind(id)
+    .execute(&admin.server.pool)
+    .await
+    .map_err(internal_error)?;
+    Ok(if updated.rows_affected() == 0 {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::NO_CONTENT
+    })
+}
+
+async fn delete_log(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    RoutePath((device_uuid, id)): RoutePath<(String, i64)>,
+) -> Result<StatusCode, StatusCode> {
+    admin.authorize(&headers)?;
+    let deleted = sqlx::query("DELETE FROM logs WHERE device_uuid = ? AND id = ?")
+        .bind(&device_uuid)
+        .bind(id)
+        .execute(&admin.server.pool)
+        .await
+        .map_err(internal_error)?;
+    Ok(if deleted.rows_affected() == 0 {
+        StatusCode::NOT_FOUND
+    } else {
+        StatusCode::NO_CONTENT
+    })
+}
+
+#[derive(Deserialize)]
+struct PerfQuery {
+    hours: Option<i64>,
+    name: Option<String>,
+    device_uuid: Option<String>,
+    limit: Option<i64>,
+}
+
+async fn perf_report(
+    State(admin): State<Admin>,
+    headers: HeaderMap,
+    Query(query): Query<PerfQuery>,
+) -> Result<Json<crate::db::perf::Report>, StatusCode> {
+    admin.authorize(&headers)?;
+    let hours = query.hours.unwrap_or(24).clamp(1, 24 * 365);
+    let since_ms = Utc::now().timestamp_millis() - hours * 3_600_000;
+    let limit = query.limit.unwrap_or(50).clamp(1, 500);
+    let filter = crate::db::perf::Filter {
+        since_ms: Some(since_ms),
+        until_ms: None,
+        device_uuid: query.device_uuid.filter(|d| !d.trim().is_empty()),
+        name: query.name.filter(|n| !n.trim().is_empty()),
+        limit: Some(limit),
+    };
+    let report = crate::db::perf::report(&admin.server.pool, &filter)
+        .await
+        .map_err(internal_error)?;
+    Ok(Json(report))
 }
 
 async fn backup(
