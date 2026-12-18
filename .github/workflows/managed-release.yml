@@ -1,14 +1,71 @@
 name: Publish managed sync server
 
 on:
+  workflow_dispatch:
   push:
-    tags: ['v*']
+    branches:
+      - master
+    tags:
+      - 'v*'
+
+concurrency:
+  group: backend-release
+  cancel-in-progress: false
 
 permissions:
   contents: write
 
 jobs:
+  release-eligibility:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      publish: ${{ steps.version.outputs.publish }}
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check backend version
+        id: version
+        env:
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          version=$(node -e '
+            const toml = require("node:fs").readFileSync("Cargo.toml", "utf8");
+            const section = toml.match(/(?:^|\r?\n)\[package\]\r?\n([\s\S]*?)(?=\r?\n\[|$)/);
+            const match = section?.[1].match(/^version\s*=\s*"(\d+\.\d+\.\d+)"/m);
+            if (!match) process.exit(1);
+            process.stdout.write(match[1]);
+          ')
+          tag="v$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            if [[ "$GITHUB_REF_NAME" != "$tag" ]]; then
+              echo "Tag $GITHUB_REF_NAME does not match Cargo.toml version $version." >&2
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          existing=$(git ls-remote --tags origin "refs/tags/$tag")
+          if [[ -n "$existing" ]]; then
+            echo "Backend version $version already has release tag $tag. Skipping release."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+
   package:
+    needs: release-eligibility
+    if: needs.release-eligibility.outputs.publish == 'true'
     strategy:
       matrix:
         include:
@@ -25,6 +82,7 @@ jobs:
     env:
       PLATFORM: ${{ matrix.platform }}
       SUFFIX: ${{ matrix.suffix }}
+      VERSION: ${{ needs.release-eligibility.outputs.version }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.96.0
@@ -36,12 +94,11 @@ jobs:
           TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         run: |
-          version="${GITHUB_REF_NAME#v}"
           cargo metadata --locked --no-deps --format-version 1 |
-            node -e 'const m = JSON.parse(require("node:fs").readFileSync(0)); if (m.packages[0].version !== process.argv[1]) process.exit(1)' "$version"
+            node -e 'const m = JSON.parse(require("node:fs").readFileSync(0)); if (m.packages[0].version !== process.argv[1]) process.exit(1)' "$VERSION"
           cargo build --release --locked
           mkdir -p release
-          asset="time-tracker-backend-$version-$PLATFORM$SUFFIX"
+          asset="time-tracker-backend-$VERSION-$PLATFORM$SUFFIX"
           cp "target/release/Time-Tracker-Backend$SUFFIX" "release/$asset"
           (cd release && npx --yes --package @tauri-apps/cli@2.8.4 tauri signer sign "$asset")
       - uses: actions/upload-artifact@v4
@@ -49,17 +106,63 @@ jobs:
           name: sync-server-${{ matrix.platform }}
           path: release/
           if-no-files-found: error
+
   release:
-    needs: package
+    needs: [release-eligibility, package]
+    if: needs.release-eligibility.outputs.publish == 'true'
     runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.release-eligibility.outputs.version }}
+      TAG: ${{ needs.release-eligibility.outputs.tag }}
     steps:
       - uses: actions/download-artifact@v4
         with:
           pattern: sync-server-*
           merge-multiple: true
           path: release
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Generate and sign manifest
+        env:
+          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const version = process.env.VERSION;
+            const tag = process.env.TAG;
+            const root = `https://github.com/${process.env.GH_REPO}/releases/download/${tag}`;
+            const winAsset = `time-tracker-backend-${version}-windows-x64.exe`;
+            const linuxAsset = `time-tracker-backend-${version}-linux-x64`;
+            const manifest = {
+              version,
+              platforms: {
+                "windows-x64": {
+                  asset: winAsset,
+                  url: `${root}/${winAsset}`,
+                  signature_url: `${root}/${winAsset}.sig`
+                },
+                "linux-x64": {
+                  asset: linuxAsset,
+                  url: `${root}/${linuxAsset}`,
+                  signature_url: `${root}/${linuxAsset}.sig`
+                }
+              }
+            };
+            fs.writeFileSync("release/latest.json", JSON.stringify(manifest, null, 2) + "\n");
+          '
+          (cd release && npx --yes --package @tauri-apps/cli@2.8.4 tauri signer sign latest.json)
       - name: Publish signed packages
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-        run: gh release create "$GITHUB_REF_NAME" --verify-tag --title "Time Tracker Backend $GITHUB_REF_NAME" --generate-notes release/*
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            gh release create "$TAG" --verify-tag --title "Time Tracker Backend $TAG" --generate-notes release/*
+          else
+            gh release create "$TAG" --target "$GITHUB_SHA" --title "Time Tracker Backend $TAG" --generate-notes release/*
+          fi

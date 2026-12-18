@@ -1,0 +1,9 @@
+#!/bin/sh
+# Every push to master must bump the backend version so CI publishes a new signed release.
+zero=0000000000000000000000000000000000000000
+while read -r local_ref local_sha remote_ref remote_sha; do
+    [ "$remote_ref" = "refs/heads/master" ] || continue
+    [ "$local_sha" = "$zero" ] && continue
+    node scripts/check-version-bump.mjs "$local_sha" "$remote_sha" || exit 1
+done
+exit 0

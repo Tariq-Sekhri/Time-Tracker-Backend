@@ -51,6 +51,7 @@ impl Admin {
 #[derive(Serialize)]
 struct Ready {
     admin_port: u16,
+    version: &'static str,
 }
 
 pub async fn run() -> anyhow::Result<()> {
@@ -97,6 +98,7 @@ pub async fn run() -> anyhow::Result<()> {
 
     let ready = serde_json::to_vec(&Ready {
         admin_port: admin.local_addr()?.port(),
+        version: env!("CARGO_PKG_VERSION"),
     })?;
     std::fs::write("ready.tmp", ready)?;
     std::fs::rename("ready.tmp", "ready.json")?;

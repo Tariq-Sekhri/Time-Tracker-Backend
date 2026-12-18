@@ -30,13 +30,15 @@ allow other devices on a private network. The host must stay awake for sync.
 
 ### Publishing managed packages
 
-The backend release workflow packages Windows x64 and Ubuntu x64 from a
-version tag matching Cargo.toml. Configure the repository's
-`TAURI_SIGNING_PRIVATE_KEY` and, if applicable,
-`TAURI_SIGNING_PRIVATE_KEY_PASSWORD` with the signing key corresponding to
-Time Tracker Desktop's updater public key. The first managed package version is
-`v0.2.0`. Update the pinned package version in Desktop when releasing a new
-managed backend version.
+The backend release workflow packages Windows x64 and Ubuntu x64 whenever a bumped commit is pushed to `master` (or when a matching `v*` version tag is pushed), and publishes a signed `latest.json` manifest alongside the binaries so managed Desktop installations can auto-update.
+
+Before every push to `master`, bump the version with:
+
+```powershell
+.\bump.ps1 patch   # or minor / major (also: node scripts/bump.mjs p)
+```
+
+Activate the local pre-push hook once with `git config core.hooksPath .githooks` so unbumped pushes to `master` are rejected. Configure the repository's `TAURI_SIGNING_PRIVATE_KEY` and, if applicable, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` with the signing key corresponding to Time Tracker Desktop's updater public key.
 
 ## Read-only integrations
 
